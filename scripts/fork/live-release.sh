@@ -16,12 +16,14 @@ cleanup() {
 }
 trap cleanup EXIT
 cd "$repo" || exit 1
-git fetch -q origin live && git fetch -q upstream main || { echo "FETCH FAILED"; exit 1; }
+git fetch -q origin live && git fetch -q upstream main v1 || { echo "FETCH FAILED"; exit 1; }
 rm -rf "$wt"
 git worktree prune
 git worktree add -q --detach "$wt" origin/live || { echo "WORKTREE FAILED"; exit 1; }
 cd "$wt" || exit 1
-out=$(PATH=$node22:$PATH node scripts/fork/release.mjs --write 2>&1) || { echo "$out"; echo "RELEASE SCRIPT FAILED"; exit 1; }
+# Upstream main is the v2 rewrite and shares no history with live since its 2026-12-08 cut, so the
+# default merge base with upstream/main fails; live holds the v1 line, whose merge base is the release it took.
+out=$(PATH=$node22:$PATH node scripts/fork/release.mjs --write --upstream "$(git merge-base HEAD upstream/v1)" 2>&1) || { echo "$out"; echo "RELEASE SCRIPT FAILED"; exit 1; }
 echo "$out"
 tip=$(git rev-parse HEAD)
 if [ "$tip" = "$(git rev-parse origin/live)" ]; then
