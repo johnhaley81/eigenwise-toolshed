@@ -4353,20 +4353,21 @@ function runTeammateIdle(teammateName?: any) {
 // an exact agent name may prove identity.
 function finishDispatch(title?: any, options: any = {}) {
   // Read-only, so done closes it: an unscoped write dispatch now owns the whole tree and must submit (GH-341).
-  const ticket = store.createTicket(slug, { title, category: 'research', source: 'test' });
+  const projectSlug = options.slug || slug;
+  const ticket = store.createTicket(projectSlug, { title, category: 'research', source: 'test' });
   const sessionId = options.sessionId || `idle-${ticket.id}`;
-  const prepared = store.prepareDispatch(slug, ticket.ref, { sessionId });
+  const prepared = store.prepareDispatch(projectSlug, ticket.ref, { sessionId });
   const executor = prepared.ticket.dispatchExecutor;
   const agentName = options.agentName || `idle-teammate-${ticket.id}`;
-  assert.equal(store.recordDispatchLaunch(slug, ticket.ref, { sessionId, token: prepared.token, executor, agentName }).ok, true);
+  assert.equal(store.recordDispatchLaunch(projectSlug, ticket.ref, { sessionId, token: prepared.token, executor, agentName }).ok, true);
   if (options.agentId) assert.equal(store.bindDispatchAgent(sessionId, executor, options.agentId, agentName).ok, true);
   const by = `idle-worker-${ticket.id}`;
-  assert.equal(store.claimTicket(slug, ticket.ref, by, { sessionId, token: prepared.token, executor }).ok, true);
+  assert.equal(store.claimTicket(projectSlug, ticket.ref, by, { sessionId, token: prepared.token, executor }).ok, true);
   if (options.terminal !== false) {
-    const done = store.completeTicket(slug, ticket.ref, by, { sessionId });
+    const done = store.completeTicket(projectSlug, ticket.ref, by, { sessionId });
     assert.equal(done.ok, true, `completeTicket refused: ${done.reason}`);
   }
-  return { ref: ticket.ref, sessionId, executor, agentName };
+  return { id: ticket.id, slug: projectSlug, ref: ticket.ref, sessionId, executor, agentName };
 }
 
 test('an unbound terminal dispatch is matched by teammate name alone', () => {
@@ -4424,6 +4425,100 @@ test('the former TeammateIdle payload does not wake a terminal executor', () => 
 test('the harness TeammateIdle payload leaves a working executor alone', () => {
   const dispatch = finishDispatch('working dispatch meeting the real payload', { terminal: false });
   assert.equal(runTeammateIdle(dispatch.agentName), null);
+});
+
+// The late-steer guard asks these three lookups about one agent per SendMessage, so they only decode tickets whose
+// stored JSON mentions the identity. These oracles are the full scan they replaced; the lookups must still agree.
+function everyTicketInProjectOrder() {
+  return store.listProjects({ all: true }).flatMap((project: { slug: string }) => store.listTickets(project.slug).map((ticket: any) => ({ slug: project.slug, ticket })));
+}
+
+function fullScanTerminalDispatchTarget(target: string) {
+  let terminal = null;
+  for (const { slug: projectSlug, ticket } of everyTicketInProjectOrder()) {
+    const state = ticket.dispatch;
+    if (!state || state.agentName !== target || !state.terminalAt || (state.outcome !== 'died' && ticket.claim?.by)) continue;
+    terminal = { slug: projectSlug, id: ticket.id, ref: ticket.ref, outcome: state.outcome, terminalAt: state.terminalAt };
+  }
+  return terminal;
+}
+
+function fullScanIsolatedDispatchWithMissingWorktree(target: string) {
+  for (const { slug: projectSlug, ticket } of everyTicketInProjectOrder()) {
+    const state = ticket.dispatch;
+    if (!state || state.agentName !== target || state.sharedTree !== false || !state.worktree || fs.existsSync(state.worktree)) continue;
+    return { slug: projectSlug, id: ticket.id, ref: ticket.ref, worktree: state.worktree };
+  }
+  return null;
+}
+
+function secondGuardProject() {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'sq-late-steer-second-'));
+  execFileSync('git', ['init', '--quiet', '-b', 'main'], { cwd: project });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: project });
+  execFileSync('git', ['config', 'user.name', 'Late Steer Test'], { cwd: project });
+  fs.writeFileSync(path.join(project, 'tracked.js'), 'module.exports = 1;\n');
+  execFileSync('git', ['add', 'tracked.js'], { cwd: project });
+  execFileSync('git', ['commit', '--quiet', '-m', 'seed fixture'], { cwd: project });
+  return store.ensureProject(project).slug;
+}
+
+test('a ticket that only mentions the agent name never changes a lookup result', () => {
+  const agentName = `decoy-target-${Date.now()}`;
+  const real = finishDispatch('real dispatch behind the decoys', { agentName, agentId: `${agentName}-id` });
+  const mentioning = store.createTicket(slug, { title: `Notes about ${agentName}`, description: `Spoke to ${agentName} yesterday`, category: 'research', source: 'test' });
+  store.addComment(slug, mentioning.ref, { by: 'tester', source: 'mcp', body: `${agentName} finished` });
+  const lookalike = finishDispatch('dispatch whose name only contains the target', { agentName: `${agentName}-sibling` });
+
+  const expected = { slug, id: real.id, ref: real.ref };
+  const target = store.terminalDispatchTarget(agentName);
+  assert.deepEqual({ slug: target.slug, id: target.id, ref: target.ref }, expected);
+  assert.deepEqual(target, fullScanTerminalDispatchTarget(agentName));
+  assert.equal(store.terminalDispatchForIdle({ agentName })?.ref, real.ref);
+  assert.equal(store.terminalDispatchTarget(`${agentName}-sibling`)?.ref, lookalike.ref);
+  assert.equal(store.isolatedDispatchWithMissingWorktree(agentName), null);
+
+  const worktree = path.join(os.tmpdir(), `sq-late-steer-missing-${Date.now()}`);
+  independentTicketWrite(slug, real.id, { dispatch: { ...store.getTicket(slug, real.id).dispatch, sharedTree: false, worktree } });
+  assert.deepEqual(store.isolatedDispatchWithMissingWorktree(agentName), { slug, id: real.id, ref: real.ref, worktree });
+  assert.deepEqual(store.isolatedDispatchWithMissingWorktree(agentName), fullScanIsolatedDispatchWithMissingWorktree(agentName));
+  assert.equal(store.isolatedDispatchWithMissingWorktree(`${agentName}-sibling`), null);
+});
+
+test('terminalDispatchTarget keeps the last match across projects and on equal ticket order', () => {
+  const otherSlug = secondGuardProject();
+  const agentName = `shared-target-${Date.now()}`;
+  const first = finishDispatch('first shared name', { agentName });
+  const second = finishDispatch('second shared name, other project', { agentName, slug: otherSlug });
+  const third = finishDispatch('third shared name, first project', { agentName });
+  const fourth = finishDispatch('fourth shared name, other project', { agentName, slug: otherSlug });
+  const matches = [first, second, third, fourth];
+  assert.equal(new Set(matches.map((match) => match.slug)).size, 2);
+
+  const lastInOrder = fullScanTerminalDispatchTarget(agentName);
+  assert.ok(matches.some((match) => match.ref === lastInOrder?.ref));
+  assert.deepEqual(store.terminalDispatchTarget(agentName), lastInOrder);
+
+  const sharedOrder = 1700000000000;
+  for (const match of matches) independentTicketWrite(match.slug, match.id, { order: sharedOrder });
+  const tied = fullScanTerminalDispatchTarget(agentName);
+  assert.deepEqual(store.terminalDispatchTarget(agentName), tied);
+});
+
+test('an agent name nothing stores resolves to null in all three lookups', () => {
+  finishDispatch('some unrelated dispatch');
+  const target = `no-such-agent-${Date.now()}`;
+  assert.equal(store.terminalDispatchTarget(target), null);
+  assert.equal(store.isolatedDispatchWithMissingWorktree(target), null);
+  assert.equal(store.terminalDispatchForIdle({ agentName: target, agentId: `${target}-id` }), null);
+  assert.equal(store.terminalDispatchTarget('  '), null);
+});
+
+test('a name with JSON-escaped characters is still found by its stored form', () => {
+  const agentName = `quoted "name" \\ ${Date.now()}`;
+  const dispatch = finishDispatch('dispatch with an awkward name', { agentName });
+  assert.equal(store.terminalDispatchTarget(agentName)?.ref, dispatch.ref);
+  assert.equal(store.terminalDispatchForIdle({ agentName })?.ref, dispatch.ref);
 });
 
 test('SQ-971: TeammateIdle leaves a claimed rejected-submission checkpoint active', () => {
