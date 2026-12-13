@@ -4491,7 +4491,8 @@ test('terminalDispatchTarget keeps the last match across projects and on equal t
   const first = finishDispatch('first shared name', { agentName });
   const second = finishDispatch('second shared name, other project', { agentName, slug: otherSlug });
   const third = finishDispatch('third shared name, first project', { agentName });
-  const matches = [first, second, third];
+  const fourth = finishDispatch('fourth shared name, other project', { agentName, slug: otherSlug });
+  const matches = [first, second, third, fourth];
   assert.equal(new Set(matches.map((match) => match.slug)).size, 2);
 
   const lastInOrder = fullScanTerminalDispatchTarget(agentName);
