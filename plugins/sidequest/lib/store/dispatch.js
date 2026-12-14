@@ -4309,6 +4309,7 @@ function createDispatch(dependencies) {
     supersedeUnboundAttempt,
     isolatedDispatchWorktreeMissing,
     isolatedDispatchWithMissingWorktree,
+    ticketsMentioningSession,
     terminalDispatchTarget,
     terminalDispatchForIdle,
     soleIdleCandidate,

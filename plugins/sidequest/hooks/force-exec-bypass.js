@@ -1474,20 +1474,20 @@ function terminalExecutorTicket(input) {
     const store = require(runtimeModule("store"));
     const matches = [];
     let liveBinding = false;
-    for (const project of store.listProjects({ all: true })) {
-      for (const ticket of store.listTickets(project.slug)) {
-        liveBinding = liveBinding || liveDispatchBinding(ticket, sessionId, agentId);
-        if (!ticket.ref || ticket.dispatch?.sessionId !== sessionId || !dispatchIdentityMatches(ticket, agentId, executor)) continue;
-        if (!ticket.dispatch?.terminalAt) return null;
-        if (ticket.claim?.by) continue;
-        if (ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref) {
-          const by = String(ticket.completion?.by || "the control plane").trim();
-          matches.push({ ref: ticket.ref, closedBy: `superseded by ${ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref} through ${by}`, outcome: "superseded" });
-        } else if (ticket.status === "done" || ticket.archived) {
-          const by = String(ticket.completion?.by || "the control plane").trim();
-          const action = ticket.completion?.purpose === "grooming" ? "groomClosed" : "delivered";
-          matches.push({ ref: ticket.ref, closedBy: `${action} by ${by}`, outcome: ticket.archived ? "archived" : "done" });
-        }
+    const projects = new Set(store.listProjects({ all: true }).map((project) => project.slug));
+    for (const { slug, ticket } of store.ticketsMentioningSession(sessionId)) {
+      if (!projects.has(slug)) continue;
+      liveBinding = liveBinding || liveDispatchBinding(ticket, sessionId, agentId);
+      if (!ticket.ref || ticket.dispatch?.sessionId !== sessionId || !dispatchIdentityMatches(ticket, agentId, executor)) continue;
+      if (!ticket.dispatch?.terminalAt) return null;
+      if (ticket.claim?.by) continue;
+      if (ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref) {
+        const by = String(ticket.completion?.by || "the control plane").trim();
+        matches.push({ ref: ticket.ref, closedBy: `superseded by ${ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref} through ${by}`, outcome: "superseded" });
+      } else if (ticket.status === "done" || ticket.archived) {
+        const by = String(ticket.completion?.by || "the control plane").trim();
+        const action = ticket.completion?.purpose === "grooming" ? "groomClosed" : "delivered";
+        matches.push({ ref: ticket.ref, closedBy: `${action} by ${by}`, outcome: ticket.archived ? "archived" : "done" });
       }
     }
     return !liveBinding && matches.length === 1 ? matches[0] || null : null;

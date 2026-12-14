@@ -5489,6 +5489,7 @@ function reconcileLaunchedDispatches(sessionId?: any, opts?: any) {
     supersedeUnboundAttempt,
     isolatedDispatchWorktreeMissing,
     isolatedDispatchWithMissingWorktree,
+    ticketsMentioningSession,
     terminalDispatchTarget,
     terminalDispatchForIdle,
     soleIdleCandidate,
