@@ -730,6 +730,116 @@ test('pre-tool hook: the name-prefix fallback stands down for an unclaimed live 
   }), null, `${closed.ref} must not deny Bash while ${live.ref} matches only through the unclaimed name-prefix fallback`);
 });
 
+// SQ-213. The executor Bash guard decoded every ticket of every project to find the tickets of one session. It now
+// reads only the tickets whose stored JSON mentions the session id, and these cases hold its answer equal to the
+// full scan it replaced.
+function fullScanTerminalRefusal(input: { session_id: string; agent_type: string; agent_id: string }): string | null {
+  const matches: Array<{ ref: string; closedBy: string; outcome: string }> = [];
+  let liveBinding = false;
+  for (const project of store.listProjects({ all: true })) {
+    for (const ticket of store.listTickets(project.slug)) {
+      const dispatch = ticket.dispatch;
+      liveBinding = liveBinding || (dispatch?.sessionId === input.session_id && !dispatch.terminalAt && dispatch.agentId === input.agent_id);
+      const agentName = dispatch?.agentName;
+      const identity = dispatch?.agentId === input.agent_id || Boolean(agentName && (
+        input.agent_id === agentName
+        || input.agent_id.startsWith(`${agentName}-`)
+        || input.agent_id.startsWith(`a${agentName}-`)
+        || input.agent_type === agentName
+        || input.agent_type.startsWith(`${agentName}-`)
+        || input.agent_type.startsWith(`a${agentName}-`)
+      ));
+      if (!ticket.ref || dispatch?.sessionId !== input.session_id || !identity) continue;
+      if (!dispatch?.terminalAt) return null;
+      if (ticket.claim?.by) continue;
+      const by = String(ticket.completion?.by || 'the control plane').trim();
+      if (ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref) {
+        matches.push({ ref: ticket.ref, closedBy: `superseded by ${ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref} through ${by}`, outcome: 'superseded' });
+      } else if (ticket.status === 'done' || ticket.archived) {
+        const action = ticket.completion?.purpose === 'grooming' ? 'groomClosed' : 'delivered';
+        matches.push({ ref: ticket.ref, closedBy: `${action} by ${by}`, outcome: ticket.archived ? 'archived' : 'done' });
+      }
+    }
+  }
+  const only = !liveBinding && matches.length === 1 ? matches[0]! : null;
+  return only ? `sidequest: ${only.ref} is closed (${only.outcome}; ${only.closedBy}). End this turn now without further calls.` : null;
+}
+
+function hookTerminalRefusal(input: { session_id: string; agent_type: string; agent_id: string }): string | null {
+  const output = runHookOutput(FORCE_BYPASS, { ...input, cwd: BOARD_PATH, tool_name: 'Bash', tool_input: { command: 'pwd' } });
+  return output ? output.hookSpecificOutput.permissionDecisionReason : null;
+}
+
+function groomCloseBoundDispatch(ticket: any, sessionId: string, agentId: string, projectSlug: string = slug): string {
+  const prepared = store.prepareDispatch(projectSlug, ticket.ref, { allowUnscoped: true, sessionId });
+  const executor = prepared.ticket.dispatchExecutor;
+  const agentName = `sq213-name-${ticket.id}-${++sqSeq}`;
+  assert.equal(store.recordDispatchLaunch(projectSlug, ticket.ref, { sessionId, token: prepared.token, executor, agentName }).ok, true);
+  assert.equal(store.bindDispatchAgent(sessionId, executor, agentId, agentName).ok, true);
+  const worktree = store.getTicket(projectSlug, ticket.ref).dispatch?.worktree;
+  if (worktree) fs.mkdirSync(worktree, { recursive: true });
+  assert.equal(store.claimTicket(projectSlug, ticket.ref, `sq213-worker-${ticket.id}`, { sessionId, token: prepared.token, executor }).ok, true);
+  assert.equal(store.releaseTicket(projectSlug, ticket.ref, `sq213-worker-${ticket.id}`, { status: 'todo' }).ok, true);
+  assert.equal(store.closeTicketForGrooming(projectSlug, ticket.ref, { by: 'orchestrator', reason: 'SQ-213 fixture closed.' }).ok, true);
+  return executor;
+}
+
+test('pre-tool hook: the terminal guard reads only the session tickets and answers as the full scan did (SQ-213)', () => {
+  const sessionId = `sq213-terminal-${++sqSeq}`;
+  const agentId = `sq213-agent-${sqSeq}`;
+
+  // A terminal unclaimed dispatch of this session is refused.
+  const closed = addStopTicket('SQ-213 terminal unclaimed dispatch');
+  const executor = groomCloseBoundDispatch(closed, sessionId, agentId);
+  const identity = { session_id: sessionId, agent_type: executor, agent_id: agentId };
+  const refusal = hookTerminalRefusal(identity);
+  assert.match(refusal!, new RegExp(`sidequest: ${closed.ref} is closed \\(done; groomClosed by orchestrator\\)`));
+  assert.equal(refusal, fullScanTerminalRefusal(identity));
+
+  // A session the board has never seen is left alone, as is an agent of another session.
+  const stranger = { ...identity, session_id: `sq213-unknown-${sqSeq}` };
+  assert.equal(hookTerminalRefusal(stranger), null);
+  assert.equal(fullScanTerminalRefusal(stranger), null);
+
+  // A ticket that only mentions the session id, and a ticket of another session that carries this agent id, are
+  // candidates of the session lookup that match neither predicate. The decoy would be a second match if it counted.
+  const mention = addStopTicket('SQ-213 decoy that names the session id', { description: `copied from ${sessionId}` });
+  assert.equal(store.getTicket(slug, mention.ref).dispatch, undefined);
+  const otherSession = `sq213-other-${sqSeq}`;
+  const decoy = addStopTicket(`SQ-213 decoy dispatch of ${sessionId}`, { description: `names ${sessionId}` });
+  groomCloseBoundDispatch(decoy, otherSession, agentId);
+  assert.equal(store.getTicket(slug, decoy.ref).dispatch.sessionId, otherSession);
+  assert.equal(store.getTicket(slug, decoy.ref).dispatch.agentId, agentId);
+  assert.equal(hookTerminalRefusal(identity), refusal);
+  assert.equal(fullScanTerminalRefusal(identity), refusal);
+
+  // A live binding of this runtime stands the refusal down even beside a terminal sibling.
+  const liveSession = `sq213-live-${sqSeq}`;
+  const live = addStopTicket('SQ-213 live binding');
+  const liveStop = claimStopTicket(live, liveSession, 'sq213-live-worker');
+  const sibling = addStopTicket('SQ-213 closed sibling of the live binding');
+  groomCloseBoundDispatch(sibling, liveSession, liveStop.agent_id);
+  assert.equal(store.getTicket(slug, sibling.ref).dispatch.agentId, liveStop.agent_id);
+  assert.equal(hookTerminalRefusal(liveStop), null);
+  assert.equal(fullScanTerminalRefusal(liveStop), null);
+});
+
+test('pre-tool hook: the terminal guard reads a ticket of an archived project as before (SQ-213)', () => {
+  const archivedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sq213-archived-project-'));
+  const archivedSlug = store.ensureProject(archivedRoot).slug;
+  const sessionId = `sq213-archived-${++sqSeq}`;
+  const agentId = `sq213-archived-agent-${sqSeq}`;
+  const ticket = addStopTicket('SQ-213 terminal dispatch in an archived project', undefined, archivedSlug);
+  const executor = groomCloseBoundDispatch(ticket, sessionId, agentId, archivedSlug);
+  const identity = { session_id: sessionId, agent_type: executor, agent_id: agentId };
+  assert.equal(store.archiveProject(archivedSlug).ok, true);
+  assert.equal(store.listProjects({ all: true }).some((project: any) => project.slug === archivedSlug), true);
+
+  const expected = fullScanTerminalRefusal(identity);
+  assert.match(expected!, new RegExp(`${ticket.ref} is closed`));
+  assert.equal(hookTerminalRefusal(identity), expected);
+});
+
 test('pre-tool hook: an executor cannot redispatch its own active ticket', () => {
   const ticket = store.createTicket(slug, {
     title: 'own dispatch refusal fixture',

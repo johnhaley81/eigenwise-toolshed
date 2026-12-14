@@ -107,6 +107,7 @@ interface Store {
   recordDispatchLaunch: (slug: string, ref: string, options: Record<string, unknown>) => unknown;
   listProjects: (options: { all: boolean }) => Array<{ slug: string }>;
   listTickets: (slug: string) => Ticket[];
+  ticketsMentioningSession: (sessionId: string) => Array<{ slug: string; ticket: Ticket }>;
   readMeta: (slug: string) => { path?: string } | null;
   executionScope: (slug: string, ticket: Ticket) => string[];
   resolveExec: (model: string, effort: string) => unknown;
@@ -732,31 +733,37 @@ function terminalExecutorTicket(input: HookInput): TerminalExecutorTicket | null
     const store = require(runtimeModule('store')) as Store;
     const matches: TerminalExecutorTicket[] = [];
     let liveBinding = false;
-    for (const project of store.listProjects({ all: true })) {
-      for (const ticket of store.listTickets(project.slug)) {
-        liveBinding = liveBinding || liveDispatchBinding(ticket, sessionId, agentId);
-        if (!ticket.ref || ticket.dispatch?.sessionId !== sessionId || !dispatchIdentityMatches(ticket, agentId, executor)) continue;
-        // One runtime identity reaches more than one sibling dispatch of the same
-        // session: a bind records an agent id on any sibling whose own id is still unset,
-        // and the name fallbacks above match by prefix. So a terminal sibling alone never
-        // proves this agent is finished, while a non-terminal one proves the identity is
-        // still in play, whether or not that sibling has been claimed yet: the caller's own
-        // dispatch may itself be unclaimed on its first tool call, which is the claim call
-        // that would otherwise create the claim this guard is looking for. Standing down for
-        // an unclaimed non-terminal sibling too means a finished agent goes unrefused
-        // somewhat more often, the same trade this guard already makes for a claimed one; an
-        // unrefused finished agent burns a few calls, a wrongly refused live agent loses its
-        // ticket.
-        if (!ticket.dispatch?.terminalAt) return null;
-        if (ticket.claim?.by) continue;
-        if (ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref) {
-          const by = String(ticket.completion?.by || 'the control plane').trim();
-          matches.push({ ref: ticket.ref, closedBy: `superseded by ${ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref} through ${by}`, outcome: 'superseded' });
-        } else if (ticket.status === 'done' || ticket.archived) {
-          const by = String(ticket.completion?.by || 'the control plane').trim();
-          const action = ticket.completion?.purpose === 'grooming' ? 'groomClosed' : 'delivered';
-          matches.push({ ref: ticket.ref, closedBy: `${action} by ${by}`, outcome: ticket.archived ? 'archived' : 'done' });
-        }
+    // Both predicates below require dispatch.sessionId === sessionId, and a stored session id is a substring
+    // of its ticket JSON, so the prefilter drops only tickets neither predicate could match. It skips derived
+    // routing, which never writes dispatch, claim, ref, status, archived, submission or completion. The result
+    // does not depend on ticket order: any non-terminal match returns null whenever it is reached, liveBinding
+    // only ever turns true, and a single collected match is the same match in any order. The project set stays
+    // that of listProjects({ all: true }) (SQ-213).
+    const projects = new Set(store.listProjects({ all: true }).map((project) => project.slug));
+    for (const { slug, ticket } of store.ticketsMentioningSession(sessionId)) {
+      if (!projects.has(slug)) continue;
+      liveBinding = liveBinding || liveDispatchBinding(ticket, sessionId, agentId);
+      if (!ticket.ref || ticket.dispatch?.sessionId !== sessionId || !dispatchIdentityMatches(ticket, agentId, executor)) continue;
+      // One runtime identity reaches more than one sibling dispatch of the same
+      // session: a bind records an agent id on any sibling whose own id is still unset,
+      // and the name fallbacks above match by prefix. So a terminal sibling alone never
+      // proves this agent is finished, while a non-terminal one proves the identity is
+      // still in play, whether or not that sibling has been claimed yet: the caller's own
+      // dispatch may itself be unclaimed on its first tool call, which is the claim call
+      // that would otherwise create the claim this guard is looking for. Standing down for
+      // an unclaimed non-terminal sibling too means a finished agent goes unrefused
+      // somewhat more often, the same trade this guard already makes for a claimed one; an
+      // unrefused finished agent burns a few calls, a wrongly refused live agent loses its
+      // ticket.
+      if (!ticket.dispatch?.terminalAt) return null;
+      if (ticket.claim?.by) continue;
+      if (ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref) {
+        const by = String(ticket.completion?.by || 'the control plane').trim();
+        matches.push({ ref: ticket.ref, closedBy: `superseded by ${ticket.submission?.supersededBy?.ref || ticket.completion?.supersededBy?.ref} through ${by}`, outcome: 'superseded' });
+      } else if (ticket.status === 'done' || ticket.archived) {
+        const by = String(ticket.completion?.by || 'the control plane').trim();
+        const action = ticket.completion?.purpose === 'grooming' ? 'groomClosed' : 'delivered';
+        matches.push({ ref: ticket.ref, closedBy: `${action} by ${by}`, outcome: ticket.archived ? 'archived' : 'done' });
       }
     }
     return !liveBinding && matches.length === 1 ? matches[0] || null : null;
