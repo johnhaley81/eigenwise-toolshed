@@ -741,8 +741,8 @@ function createDispatch(dependencies) {
     const worktree = String(state?.worktree || "").trim();
     return state?.sharedTree === false && Boolean(worktree) && !fs.existsSync(worktree);
   }
-  function ticketsMentioning(identities) {
-    const needles = Array.from(new Set(identities.map((identity) => JSON.stringify(identity).slice(1, -1))));
+  function ticketsDispatchedTo(identity) {
+    const needles = Object.entries(identity).filter(([, value]) => value).map(([field, value]) => JSON.stringify({ [field]: value }).slice(1, -1));
     const rows = db.selectRows(
       database(),
       `SELECT project, id FROM tickets WHERE ${needles.map(() => "instr(data, ?) > 0").join(" OR ")} ORDER BY ord DESC, rowid DESC`,
@@ -762,7 +762,7 @@ function createDispatch(dependencies) {
   function isolatedDispatchWithMissingWorktree(agentName) {
     const target = String(agentName || "").trim();
     if (!target) return null;
-    for (const { slug, ticket } of ticketsMentioning([target])) {
+    for (const { slug, ticket } of ticketsDispatchedTo({ agentName: target })) {
       const state = dispatchState(ticket);
       if (!state || state.agentName !== target || !isolatedDispatchWorktreeMissing(state)) continue;
       return { slug, id: ticket.id, ref: ticket.ref, worktree: state.worktree };
@@ -773,7 +773,7 @@ function createDispatch(dependencies) {
     const target = String(agentName || "").trim();
     if (!target) return null;
     let terminal = null;
-    for (const { slug, ticket } of ticketsMentioning([target])) {
+    for (const { slug, ticket } of ticketsDispatchedTo({ agentName: target })) {
       const state = dispatchState(ticket);
       if (!state || state.agentName !== target || !state.terminalAt || state.outcome !== "died" && ticket.claim?.by) continue;
       terminal = { slug, id: ticket.id, ref: ticket.ref, outcome: state.outcome, terminalAt: state.terminalAt };
@@ -787,7 +787,7 @@ function createDispatch(dependencies) {
     const executor = String(identity?.executor || "").trim();
     if (!agentId && !agentName) return null;
     const candidates = [];
-    for (const { slug, ticket } of ticketsMentioning([agentId, agentName].filter(Boolean))) {
+    for (const { slug, ticket } of ticketsDispatchedTo({ agentId, agentName })) {
       const state = dispatchState(ticket);
       if (!state || !state.terminalAt || ticket.claim?.by) continue;
       const byId = Boolean(agentId && state.agentId && String(state.agentId) === agentId);

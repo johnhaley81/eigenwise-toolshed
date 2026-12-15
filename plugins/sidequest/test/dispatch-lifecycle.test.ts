@@ -4521,6 +4521,32 @@ test('a name with JSON-escaped characters is still found by its stored form', ()
   assert.equal(store.terminalDispatchForIdle({ agentName })?.ref, dispatch.ref);
 });
 
+// An executor messages its lead as "main", a word that ordinary tickets are full of. Each decoded ticket is its own
+// query, so decoding them all took 30 s on an 8,000-ticket store, past the 10 s hook limit (SQ-217).
+test('a lookup for a name that is a common word decodes no ticket that only mentions it', () => {
+  const { StatementSync } = require('node:sqlite');
+  const agentName = 'main';
+  for (let index = 0; index < 5; index += 1) {
+    store.createTicket(slug, { title: `Merge main ${index}`, description: 'Branch "main" of origin/main', category: 'research', source: 'test' });
+  }
+  const get = StatementSync.prototype.get;
+  const decodes = (lookup: () => unknown) => {
+    let reads = 0;
+    StatementSync.prototype.get = function countedGet(this: { sourceSQL: string }, ...parameters: unknown[]) {
+      if (this.sourceSQL.startsWith('SELECT data FROM tickets')) reads += 1;
+      return get.apply(this, parameters);
+    };
+    try { const result = lookup(); return { result, reads }; } finally { StatementSync.prototype.get = get; }
+  };
+  assert.deepEqual(decodes(() => store.terminalDispatchTarget(agentName)), { result: null, reads: 0 });
+  assert.deepEqual(decodes(() => store.isolatedDispatchWithMissingWorktree(agentName)), { result: null, reads: 0 });
+  assert.deepEqual(decodes(() => store.terminalDispatchForIdle({ agentName, agentId: 'origin' })), { result: null, reads: 0 });
+
+  const dispatch = finishDispatch('dispatch that really has the common name', { agentName });
+  const found = decodes(() => store.terminalDispatchTarget(agentName));
+  assert.deepEqual([(found.result as { ref?: string } | null)?.ref, found.reads], [dispatch.ref, 1]);
+});
+
 test('SQ-971: TeammateIdle leaves a claimed rejected-submission checkpoint active', () => {
   const ticket = createFixture('rejected submission idle checkpoint');
   const sessionId = `rejected-idle-${ticket.id}`;

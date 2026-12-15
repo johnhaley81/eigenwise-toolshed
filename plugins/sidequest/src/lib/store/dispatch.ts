@@ -1044,13 +1044,14 @@ function isolatedDispatchWorktreeMissing(state?: any) {
 }
 
 // Every dispatch identity these three lookups match on is stored verbatim in the ticket JSON (normalization and
-// derived routing never rewrite dispatch.agentName or dispatch.agentId), so the JSON-escaped identity is a
-// substring of any ticket that can match. Decoding every ticket of every project to find one agent took seconds
-// on a large shared store; this decodes only the tickets whose stored text mentions an identity. Order is
+// derived routing never rewrite dispatch.agentName or dispatch.agentId), so the whole stored field is a substring
+// of any ticket that can match. Decoding every ticket of every project to find one agent took seconds on a large
+// shared store; this decodes only the tickets that store the field. The bare value is not enough: an executor
+// messages its lead as "main", a word that most tickets contain, and each decode is its own query (SQ-217). Order is
 // listProjects order, then queryTickets order (ord DESC, which on equal ord is the reverse rowid scan its index
 // walks), so callers keep the first/last-match results of the full scan.
-function ticketsMentioning(identities: string[]): Array<{ slug: string; ticket: any }> {
-  const needles = Array.from(new Set(identities.map((identity) => JSON.stringify(identity).slice(1, -1))));
+function ticketsDispatchedTo(identity: { agentName?: string; agentId?: string }): Array<{ slug: string; ticket: any }> {
+  const needles = Object.entries(identity).filter(([, value]) => value).map(([field, value]) => JSON.stringify({ [field]: value }).slice(1, -1));
   const rows = db.selectRows(
     database(),
     `SELECT project, id FROM tickets WHERE ${needles.map(() => 'instr(data, ?) > 0').join(' OR ')} ORDER BY ord DESC, rowid DESC`,
@@ -1071,7 +1072,7 @@ function ticketsMentioning(identities: string[]): Array<{ slug: string; ticket: 
 function isolatedDispatchWithMissingWorktree(agentName?: any) {
   const target = String(agentName || '').trim();
   if (!target) return null;
-  for (const { slug, ticket } of ticketsMentioning([target])) {
+  for (const { slug, ticket } of ticketsDispatchedTo({ agentName: target })) {
     const state = dispatchState(ticket);
     if (!state || state.agentName !== target || !isolatedDispatchWorktreeMissing(state)) continue;
     return { slug, id: ticket.id, ref: ticket.ref, worktree: state.worktree };
@@ -1083,7 +1084,7 @@ function terminalDispatchTarget(agentName?: any) {
   const target = String(agentName || '').trim();
   if (!target) return null;
   let terminal = null;
-  for (const { slug, ticket } of ticketsMentioning([target])) {
+  for (const { slug, ticket } of ticketsDispatchedTo({ agentName: target })) {
     const state = dispatchState(ticket);
     if (!state || state.agentName !== target || !state.terminalAt || (state.outcome !== 'died' && ticket.claim?.by)) continue;
     terminal = { slug, id: ticket.id, ref: ticket.ref, outcome: state.outcome, terminalAt: state.terminalAt };
@@ -1104,7 +1105,7 @@ function terminalDispatchForIdle(identity?: any) {
   const executor = String(identity?.executor || '').trim();
   if (!agentId && !agentName) return null;
   const candidates: any[] = [];
-  for (const { slug, ticket } of ticketsMentioning([agentId, agentName].filter(Boolean))) {
+  for (const { slug, ticket } of ticketsDispatchedTo({ agentId, agentName })) {
     const state = dispatchState(ticket);
     if (!state || !state.terminalAt || ticket.claim?.by) continue;
     const byId = Boolean(agentId && state.agentId && String(state.agentId) === agentId);
